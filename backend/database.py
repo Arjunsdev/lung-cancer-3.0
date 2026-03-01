@@ -1,7 +1,7 @@
 import sqlite3
+import uuid
 from datetime import datetime
 from typing import List, Dict, Optional
-import json
 
 DB_NAME = "radiology.db"
 
@@ -14,16 +14,29 @@ def init_db():
     conn = get_db_connection()
     c = conn.cursor()
     
-    # Patients table
+    # Patients table — uses patient_uid (UUID string) as the canonical public key
     c.execute('''
         CREATE TABLE IF NOT EXISTS patients (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_uid TEXT UNIQUE NOT NULL,
             name TEXT NOT NULL,
             age INTEGER NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
     
+    # Migration: add patient_uid to existing DB if column doesn't exist
+    try:
+        c.execute("ALTER TABLE patients ADD COLUMN patient_uid TEXT")
+        # Backfill existing rows with UUIDs
+        c.execute("SELECT id FROM patients WHERE patient_uid IS NULL")
+        rows = c.fetchall()
+        for row in rows:
+            new_uid = "PT-" + str(uuid.uuid4())[:8].upper()
+            c.execute("UPDATE patients SET patient_uid = ? WHERE id = ?", (new_uid, row["id"]))
+    except sqlite3.OperationalError:
+        pass  # Column already exists
+
     # Studies/Analysis Results table
     c.execute('''
         CREATE TABLE IF NOT EXISTS studies (
@@ -46,24 +59,45 @@ def init_db():
     conn.commit()
     conn.close()
 
-def get_or_create_patient(name: str, age: int):
+
+def create_patient(name: str, age: int) -> Dict:
+    """Creates a brand-new patient with a unique Patient UID. Returns patient dict."""
     conn = get_db_connection()
     c = conn.cursor()
-    
-    c.execute('SELECT id FROM patients WHERE name = ?', (name,))
-    patient = c.fetchone()
-    
-    if patient:
-        patient_id = patient['id']
-    else:
-        c.execute('INSERT INTO patients (name, age) VALUES (?, ?)', (name, age))
-        patient_id = c.lastrowid
-        conn.commit()
-    
-    conn.close()
-    return patient_id
 
-def save_analysis_result(patient_id: int, result: Dict):
+    patient_uid = "PT-" + str(uuid.uuid4())[:8].upper()
+    c.execute(
+        'INSERT INTO patients (patient_uid, name, age) VALUES (?, ?, ?)',
+        (patient_uid, name, age)
+    )
+    patient_id = c.lastrowid
+    conn.commit()
+    conn.close()
+    return {"id": patient_id, "patient_uid": patient_uid, "name": name, "age": age}
+
+
+def get_patient_by_uid(patient_uid: str) -> Optional[Dict]:
+    """Fetch a patient by their unique UID."""
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('SELECT * FROM patients WHERE patient_uid = ?', (patient_uid,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return dict(row)
+    return None
+
+
+def update_patient_age(patient_uid: str, age: int):
+    """Update a returning patient's age."""
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute('UPDATE patients SET age = ? WHERE patient_uid = ?', (age, patient_uid))
+    conn.commit()
+    conn.close()
+
+
+def save_analysis_result(patient_id: int, result: Dict) -> int:
     conn = get_db_connection()
     c = conn.cursor()
     
@@ -91,19 +125,19 @@ def save_analysis_result(patient_id: int, result: Dict):
     conn.close()
     return study_id
 
-def get_patient_history(name: str) -> List[Dict]:
+
+def get_patient_history(patient_uid: str) -> List[Dict]:
+    """Get all studies for a patient identified by their UID."""
     conn = get_db_connection()
     c = conn.cursor()
     
-    # Get patient ID
-    c.execute('SELECT id FROM patients WHERE name = ?', (name,))
+    c.execute('SELECT id FROM patients WHERE patient_uid = ?', (patient_uid,))
     patient = c.fetchone()
     
     if not patient:
         conn.close()
         return []
     
-    # Get studies
     c.execute('''
         SELECT * FROM studies 
         WHERE patient_id = ? 
@@ -112,18 +146,19 @@ def get_patient_history(name: str) -> List[Dict]:
     
     rows = c.fetchall()
     history = [dict(row) for row in rows]
-    
     conn.close()
     return history
 
+
 def get_last_study(patient_id: int) -> Optional[Dict]:
+    """Get the most recent study for a patient (before current one)."""
     conn = get_db_connection()
     c = conn.cursor()
     
     c.execute('''
         SELECT * FROM studies 
         WHERE patient_id = ? 
-        ORDER BY study_date DESC 
+        ORDER BY study_date DESC, id DESC
         LIMIT 1
     ''', (patient_id,))
     
@@ -133,6 +168,7 @@ def get_last_study(patient_id: int) -> Optional[Dict]:
     if row:
         return dict(row)
     return None
+
 
 def get_study_by_id(study_id: int) -> Optional[Dict]:
     conn = get_db_connection()
@@ -144,6 +180,7 @@ def get_study_by_id(study_id: int) -> Optional[Dict]:
         return dict(row)
     return None
 
+
 def get_patient(patient_id: int) -> Optional[Dict]:
     conn = get_db_connection()
     c = conn.cursor()
@@ -153,6 +190,7 @@ def get_patient(patient_id: int) -> Optional[Dict]:
     if row:
         return dict(row)
     return None
+
 
 if __name__ == "__main__":
     init_db()

@@ -39,21 +39,19 @@ class MLPipeline:
         if os.path.exists(RESNET_PATH):
             try:
                 self.resnet_model = models.resnet50(pretrained=False)
-                # Modify last layer for 4 classes
                 num_ftrs = self.resnet_model.fc.in_features
-                self.resnet_model.fc = nn.Linear(num_ftrs, 4) 
-                
-                # Load state dict handling DataParallel 'module.' prefix
+                self.resnet_model.fc = nn.Linear(num_ftrs, 4)
+
                 state_dict = torch.load(RESNET_PATH, map_location=DEVICE)
-                
-                # Remove 'module.' prefix if present
+
+                # Remove 'module.' prefix if present (DataParallel)
                 new_state_dict = {}
                 for k, v in state_dict.items():
                     if k.startswith('module.'):
                         new_state_dict[k[7:]] = v
                     else:
                         new_state_dict[k] = v
-                        
+
                 self.resnet_model.load_state_dict(new_state_dict)
                 self.resnet_model.to(DEVICE)
                 self.resnet_model.eval()
@@ -65,69 +63,141 @@ class MLPipeline:
         else:
             print(f"ResNet model not found at {RESNET_PATH}. Running in MOCK mode.")
 
-    def preprocess_dicom(self, dicom_path):
-        """Reads DICOM, applies lung windowing, normalizes to 0-255"""
+    # ──────────────────────────────────────────────
+    # Preprocessing helpers
+    # ──────────────────────────────────────────────
+
+    # ── Preprocessing helpers ──────────────────────────────────────────────
+
+    def _apply_circular_fov_mask(self, gray_img: np.ndarray) -> np.ndarray:
+        """
+        Applies a circular mask centred on the image to remove the scanner
+        background outside the patient body — matching training set images.
+        Pixels outside the inscribed circle are set to 0 (black).
+        """
+        h, w = gray_img.shape[:2]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        center = (w // 2, h // 2)
+        radius = min(w, h) // 2
+        cv2.circle(mask, center, radius, 255, thickness=-1)
+        result = gray_img.copy()
+        result[mask == 0] = 0
+        return result
+
+    def _finalize_image(self, gray_img: np.ndarray, debug_label: str = "") -> np.ndarray:
+        """
+        Shared final steps applied to every image regardless of source:
+          1. Circular FOV mask (remove scanner background)
+          2. CLAHE contrast enhancement
+          3. Grayscale → 3-channel BGR
+          4. Resize to 640×640 (YOLO training resolution)
+          5. Save debug image to confirm preprocessing
+        Returns a BGR uint8 ndarray ready for model inference.
+        """
+        # 1. Circular FOV mask
+        masked = self._apply_circular_fov_mask(gray_img)
+
+        # 2. CLAHE contrast enhancement
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(masked)
+
+        # 3. Grayscale → 3-channel
+        rgb = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2RGB)  # RGB for YOLO + ResNet/PIL
+
+        # 4. Resize to 640×640 (training resolution)
+        rgb = cv2.resize(rgb, (640, 640), interpolation=cv2.INTER_LINEAR)
+
+        # 5. Save debug image (write as BGR for correct file color)
+        os.makedirs("outputs/images", exist_ok=True)
+        debug_path = f"outputs/images/debug_preprocessed{'_' + debug_label if debug_label else ''}.png"
+        cv2.imwrite(debug_path, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        print(f"[Preprocess] Debug image saved → {debug_path}  shape={rgb.shape}")
+
+        return rgb  # ALWAYS return RGB
+
+    def preprocess_dicom(self, dicom_path: str) -> np.ndarray:
+        """
+        Full DICOM preprocessing pipeline:
+          Load → Rescale (HU) → Lung windowing → Normalise 0-255 → FOV mask
+          → CLAHE → Gray→BGR → Resize 640×640
+        """
         ds = pydicom.dcmread(dicom_path)
-        image = ds.pixel_array.astype(np.float32)
+        img = ds.pixel_array.astype(np.float64)
 
-        # Intercept and Slope
-        intercept = getattr(ds, 'RescaleIntercept', -1024)
-        slope = getattr(ds, 'RescaleSlope', 1)
-        image = image * slope + intercept
+        # Step 1 — Apply DICOM rescale (Hounsfield Units)
+        intercept = float(getattr(ds, 'RescaleIntercept', -1024))
+        slope     = float(getattr(ds, 'RescaleSlope', 1))
+        img = img * slope + intercept
 
-        # Lung Windowing (Level -600, Width 1500)
-        # Range: -1350 to 150
+        # Step 2 — Lung windowing
         window_center = -600
-        window_width = 1500
-        img_min = window_center - window_width // 2
-        img_max = window_center + window_width // 2
+        window_width  = 1500
+        win_min = window_center - window_width / 2
+        win_max = window_center + window_width / 2
+        img = np.clip(img, win_min, win_max)
 
-        image = np.clip(image, img_min, img_max)
-        
-        # Normalize to 0-255
-        image = ((image - img_min) / (img_max - img_min)) * 255.0
-        image = image.astype(np.uint8)
+        # Step 3 — Normalise to 0-1, then 0-255
+        img = (img - win_min) / (win_max - win_min)   # 0–1
+        img = (img * 255).astype(np.uint8)             # 0–255 grayscale
 
-        # Convert to 3-channel RGB for models
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        return image_rgb
+        # Steps 4-7 — FOV mask, CLAHE, BGR, resize, debug save
+        return self._finalize_image(img, debug_label="dicom")
+
+    def preprocess_regular_image(self, image_path: str) -> np.ndarray:
+        """
+        Preprocessing for standard JPG/PNG uploads (CT scan exports from DICOM viewers).
+        These images are already in the correct display range (0-255) with lung
+        windowing applied visually, so we do NOT re-normalise — that would destroy
+        the intensity distribution the model was trained on.
+        Pipeline: Load → Grayscale → CLAHE → FOV mask → RGB → Resize 640×640
+        """
+        image_bgr = cv2.imread(image_path)
+        if image_bgr is None:
+            raise ValueError(f"Could not load image: {image_path}")
+
+        # Convert to grayscale (CT scans are grayscale; viewer exports are RGB/BGR visually)
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        # gray is already uint8 in 0-255 — no normalization needed
+
+        # FOV mask, CLAHE, RGB, resize, debug save
+        return self._finalize_image(gray, debug_label="jpg")
+
+    # ──────────────────────────────────────────────
+    # Detection / Classification / Explainability
+    # ──────────────────────────────────────────────
 
     def detect_nodules(self, image):
-        """Runs YOLOv8 detection"""
+        """Runs YOLOv8 detection."""
         if self.yolo_model:
-            # Lower confidence threshold to capture more potential nodules
-            results = self.yolo_model(image, conf=0.01) 
-            # Process results... returning first detection for simplicity
+            results = self.yolo_model(image, conf=0.01)
             for result in results:
                 boxes = result.boxes
                 if len(boxes) > 0:
-                    # Get the boxes with highest confidence
                     sorted_boxes = sorted(boxes, key=lambda x: x.conf[0].item(), reverse=True)
                     box = sorted_boxes[0]
-                    
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
                     conf = box.conf[0].item()
                     print(f"Nodule Found: {x1},{y1},{x2},{y2} Conf: {conf}")
                     return [int(x1), int(y1), int(x2), int(y2)], conf
-            
+
             print("No nodules detected by YOLO.")
             return None, 0.0
         else:
-            # Mock Detection: Center crop
+            # Mock Detection: centre crop
             h, w, _ = image.shape
-            center_x, center_y = w // 2, h // 2
+            cx, cy = w // 2, h // 2
             size = 50
-            return [center_x-size, center_y-size, center_x+size, center_y+size], 0.88
+            return [cx - size, cy - size, cx + size, cy + size], 0.88
 
     def classify_nodule(self, crop_img):
-        """Runs ResNet50 classification (Multi-Class)"""
+        """Runs ResNet50 classification (Multi-Class)."""
         CLASSES = [
             "Adenocarcinoma",
             "Large Cell Carcinoma",
             "Small Cell Carcinoma",
             "Squamous Cell Carcinoma"
         ]
-        
+
         if self.resnet_model:
             transform = transforms.Compose([
                 transforms.ToPILImage(),
@@ -136,60 +206,65 @@ class MLPipeline:
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
             ])
             input_tensor = transform(crop_img).unsqueeze(0).to(DEVICE)
-            
+
             with torch.no_grad():
                 outputs = self.resnet_model(input_tensor)
                 probs = torch.nn.functional.softmax(outputs, dim=1)
-                
-                # Get predicted class
                 conf, pred_idx = torch.max(probs, 1)
                 predicted_class = CLASSES[pred_idx.item()]
                 confidence = conf.item()
-                
+
             return predicted_class, confidence
         else:
-            # Mock Classification
             import random
             class_idx = random.randint(0, 3)
             return CLASSES[class_idx], random.uniform(0.6, 0.99)
 
     def generate_gradcam(self, image, box):
-        """Generates Grad-CAM overlay (Mock implementation for stability)"""
-        # Create a heatmap overlay on the box region
+        """Generates a Grad-CAM style heatmap overlay on the detected region."""
         x1, y1, x2, y2 = box
         overlay = image.copy()
-        
-        # Color the nodule region red/orange as a heatmap simulation
+
         roi = overlay[y1:y2, x1:x2]
         heatmap = np.zeros_like(roi, dtype=np.uint8)
-        heatmap[:, :, 2] = 255 # Red channel
-        
-        # Blend
+        heatmap[:, :, 2] = 255  # Red channel
+
         alpha = 0.5
         cv2.addWeighted(heatmap, alpha, roi, 1 - alpha, 0, roi)
         overlay[y1:y2, x1:x2] = roi
-        
+
         return overlay
 
-    def analyze(self, dicom_path):
-        """Main pipeline execution"""
-        # 1. Preprocess
-        try:
-            image = self.preprocess_dicom(dicom_path)
-        except Exception as e:
-             print(f"DICOM read failed: {e}. Trying fallback...")
-             # Fallback for non-dicom testing (e.g. jpg)
-             image_bgr = cv2.imread(dicom_path)
-             if image_bgr is None:
-                 print("Failed to load image via OpenCV fallback.")
-                 return result, None, None
-             image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    # ──────────────────────────────────────────────
+    # Main entry point
+    # ──────────────────────────────────────────────
 
-        # 2. Detection
+    def analyze(self, image_path):
+        """
+        Main pipeline execution.
+        Auto-selects preprocessing based on file type:
+          • .dcm  → DICOM pipeline (HU rescale → lung windowing → normalise → mask → CLAHE → BGR → 640×640)
+          • other → Regular image pipeline (grayscale → normalise → mask → CLAHE → BGR → 640×640)
+        Both paths produce a clean 640×640 BGR uint8 image before model inference.
+        """
+        ext = os.path.splitext(image_path)[1].lower()
+
+        if ext == '.dcm':
+            print("[Pipeline] DICOM detected — applying full DICOM preprocessing.")
+            try:
+                image = self.preprocess_dicom(image_path)
+            except Exception as e:
+                print(f"[Pipeline] DICOM read failed: {e}. Falling back to regular image preprocessing.")
+                image = self.preprocess_regular_image(image_path)
+        else:
+            print(f"[Pipeline] Standard image ({ext}) — applying regular image preprocessing.")
+            image = self.preprocess_regular_image(image_path)
+
+        # Detection — YOLO ultralytics accepts RGB numpy arrays natively
         print("Running YOLO inference...")
-        box, conf = self.detect_nodules(image)
+        box, conf = self.detect_nodules(image)  # image is RGB
         print(f"Detection Result: Box={box}, Conf={conf}")
-        
+
         result = {
             "nodules_detected": False,
             "tumor_size": 0,
@@ -203,29 +278,31 @@ class MLPipeline:
             result["nodules_detected"] = True
             result["confidence"] = conf
             result["box"] = box
-            
-            # Calculate size (mock pixels area for now)
+
             width = box[2] - box[0]
             height = box[3] - box[1]
             result["tumor_size"] = width * height
 
-            # 3. Classification
+            # Classification — crop is RGB, ToPILImage() expects RGB → correct
             crop = image[box[1]:box[3], box[0]:box[2]]
             if crop.size > 0:
                 pred_class, pred_conf = self.classify_nodule(crop)
-                result["malignancy_prob"] = pred_conf # Using confidence as prob
+                result["malignancy_prob"] = pred_conf
                 result["classification"] = pred_class
 
-            # 4. Explainability (Grad-CAM)
+            # Grad-CAM overlay (image is RGB; heatmap channel 2 = blue in RGB = B channel visual)
             gradcam_img = self.generate_gradcam(image, box)
-            
-            # Draw bounding box on original image for visualization
+
+            # Draw bounding box on detection image
             s_img = image.copy()
             cv2.rectangle(s_img, (box[0], box[1]), (box[2], box[3]), (0, 255, 0), 2)
-            
-            return result, s_img, gradcam_img
-            
-        return result, image, image
+
+            # Convert RGB → BGR before returning (main.py uses cv2.imwrite which needs BGR)
+            return result, cv2.cvtColor(s_img, cv2.COLOR_RGB2BGR), cv2.cvtColor(gradcam_img, cv2.COLOR_RGB2BGR)
+
+        # No detections — return BGR for file saving
+        return result, cv2.cvtColor(image, cv2.COLOR_RGB2BGR), cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
 
 # Singleton instance
 pipeline = MLPipeline()

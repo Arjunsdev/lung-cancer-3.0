@@ -4,7 +4,7 @@ from reportlab.lib.utils import ImageReader
 from datetime import datetime
 import os
 
-def generate_pdf_report(patient_name, patient_age, study_data, output_path):
+def generate_pdf_report(patient_name, patient_age, study_data, output_path, patient_uid=None):
     c = canvas.Canvas(output_path, pagesize=letter)
     width, height = letter
 
@@ -26,7 +26,16 @@ def generate_pdf_report(patient_name, patient_age, study_data, output_path):
     c.drawString(50, y, f"Name: {patient_name}")
     c.drawString(300, y, f"Age: {patient_age}")
     y -= 20
+    # Patient UID — displayed prominently for tracking
+    if patient_uid:
+        c.setFont("Helvetica-Bold", 11)
+        c.setFillColorRGB(0, 0.4, 0.8)
+        c.drawString(50, y, f"Patient ID: {patient_uid}")
+        c.setFillColorRGB(0, 0, 0)
+        c.setFont("Helvetica", 12)
+        y -= 20
     c.drawString(50, y, f"Study Date: {study_data['study_date']}")
+
     
     # AI Findings
     y -= 50
@@ -49,12 +58,8 @@ def generate_pdf_report(patient_name, patient_age, study_data, output_path):
     c.drawString(50, y, f"Nodule Detected: {'Yes' if study_data.get('nodules_detected') else 'No'}")
     c.drawString(300, y, f"Subtype Confidence: {study_data.get('malignancy_probability', 0)*100:.1f}%")
     
-    y -= 20
-    c.drawString(50, y, f"Tumor Size: {study_data.get('tumor_size_pixels', 0)} px")
-    growth = study_data.get('growth_percentage', 0)
-    growth_str = f"{growth:+.1f}%" if growth != 0 else "N/A"
-    c.drawString(300, y, f"Growth vs Prev: {growth_str}")
-    
+
+
     # Clinical Note
     y -= 30
     c.setFont("Helvetica-Oblique", 10)
